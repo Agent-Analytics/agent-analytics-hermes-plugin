@@ -9,6 +9,8 @@ v1 scope:
 - read-only project summary, pages, events, and insights
 - empty states that point users back to the Agent Analytics Hermes skill when setup is not done yet
 
+Part of [agentanalytics.sh](https://agentanalytics.sh). The Agent Analytics skills for coding agents live in [Agent-Analytics/skills](https://github.com/Agent-Analytics/skills).
+
 ## Install in local Hermes
 
 Install from GitHub with the Hermes plugin installer:
