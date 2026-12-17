@@ -3,10 +3,11 @@
 
 Dashboard-only read plugin for Hermes.
 
-v1 scope:
-- browser-login-first for existing Agent Analytics accounts
+v0.2 scope:
+- browser login for existing Agent Analytics accounts through MCP OAuth 2.1 + PKCE
+- automatic refresh of expired access tokens
 - project selection inside the Hermes dashboard
-- read-only project summary, pages, events, and insights
+- read-only project summary, pages, events, and insights loaded from the hosted MCP server
 - empty states that point users back to the Agent Analytics Hermes skill when setup is not done yet
 
 Part of [agentanalytics.sh](https://agentanalytics.sh). The Agent Analytics skills for coding agents live in [Agent-Analytics/skills](https://github.com/Agent-Analytics/skills).
@@ -36,6 +37,14 @@ hermes dashboard
 ```
 
 The plugin appears as a `Signals` item in the Hermes web dashboard's left sidebar, using a monochrome Agent Analytics logo as its menu icon.
+
+## Sign in (0.2.0)
+
+Version 0.2.0 talks to `https://mcp.agentanalytics.sh/mcp` instead of the retired `POST /agent-sessions/start` API. Existing installs that still have an agent-session token (`aas_` / `aar_`) are signed out once, with a note on the Signals tab. Choose **Sign in**, approve access in the browser, and the dashboard keeps polling until the connection is stored.
+
+If the browser cannot reach the local callback, paste the full callback URL from the address bar into **Callback URL or code**. Access tokens refresh on their own; you do not sign in again every hour.
+
+Details, including the tool mapping for each Signals section, are in [docs/hermes.md](docs/hermes.md).
 
 ## Free-plan dashboard limits
 

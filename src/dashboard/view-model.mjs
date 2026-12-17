@@ -5,6 +5,28 @@ export function derivePluginView(status = {}) {
   return 'ready';
 }
 
+export function parseAuthorizationCode(value) {
+  const text = String(value || '').trim();
+  if (!text) return { code: '', state: '' };
+  const queryText = text.includes('://')
+    ? (() => {
+        try {
+          return new URL(text).search.replace(/^\?/, '');
+        } catch {
+          return '';
+        }
+      })()
+    : text.replace(/^\?/, '');
+  if (queryText.includes('=')) {
+    const params = new URLSearchParams(queryText);
+    return {
+      code: params.get('code') || '',
+      state: params.get('state') || '',
+    };
+  }
+  return { code: text, state: '' };
+}
+
 export function normalizeProjects(projects = []) {
   return (Array.isArray(projects) ? projects : []).map((project) => ({
     id: String(project.id || ''),

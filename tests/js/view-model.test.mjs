@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { derivePluginView, normalizeProjects } from '../../src/dashboard/view-model.mjs';
+import { derivePluginView, normalizeProjects, parseAuthorizationCode } from '../../src/dashboard/view-model.mjs';
 
 test('derivePluginView returns login when user is not connected', () => {
   assert.equal(
@@ -28,6 +28,33 @@ test('derivePluginView returns ready when connected with selected project', () =
   assert.equal(
     derivePluginView({ auth: { connected: true, pendingAuthRequest: null }, selectedProject: { name: 'docs' } }),
     'ready'
+  );
+});
+
+test('parseAuthorizationCode accepts a callback URL, a query string, or a bare code', () => {
+  assert.deepEqual(
+    parseAuthorizationCode('http://127.0.0.1:8734/callback?code=splendid-code&state=state-1'),
+    { code: 'splendid-code', state: 'state-1' }
+  );
+  assert.deepEqual(parseAuthorizationCode('?code=from-query&state=state-2'), {
+    code: 'from-query',
+    state: 'state-2',
+  });
+  assert.deepEqual(parseAuthorizationCode('bare-code'), { code: 'bare-code', state: '' });
+  assert.deepEqual(parseAuthorizationCode(''), { code: '', state: '' });
+});
+
+test('derivePluginView stays on login when a legacy session needs MCP sign-in', () => {
+  assert.equal(
+    derivePluginView({
+      auth: {
+        connected: false,
+        pendingAuthRequest: null,
+        migrationRequired: true,
+        lastError: 'Sign in again to connect Hermes through MCP.',
+      },
+    }),
+    'login'
   );
 });
 

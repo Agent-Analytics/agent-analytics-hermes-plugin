@@ -1,11 +1,43 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
+import sys
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
-from urllib import error, request
+from typing import Any, Callable, Dict, Optional
+from urllib.parse import urlparse
+
+_DASHBOARD_DIR = Path(__file__).resolve().parent
+if str(_DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(_DASHBOARD_DIR))
+
+from api_errors import AgentAnalyticsAPIError
+from mcp_client import McpClient, McpSessionExpired, McpUnauthorized
+from mcp_oauth import (
+    CLIENT_NAME,
+    DEFAULT_SCOPES,
+    MCP_URL,
+    build_authorize_url,
+    discover,
+    exchange_authorization_code,
+    make_pkce,
+    parse_authorization_input,
+    refresh_access_token,
+    register_client,
+)
+from oauth_callback import LoopbackOAuthServer, callback_page
+from summary_map import (
+    events_payload,
+    insight_period,
+    insights_payload,
+    overview_to_stats,
+    pages_payload,
+    project_shell,
+    today_event_count,
+    usage_payload,
+)
 
 try:
     from fastapi import APIRouter, HTTPException
@@ -38,20 +70,29 @@ except ModuleNotFoundError:  # pragma: no cover - test fallback when FastAPI is 
 
 PLUGIN_ID = 'agent-analytics'
 PLUGIN_STATE_FILE = 'agent-analytics-hermes-plugin.json'
-DEFAULT_BASE_URL = 'https://api.agentanalytics.sh'
-DEFAULT_SCOPES = ['account:read', 'projects:read', 'analytics:read']
+PLUGIN_VERSION = '0.2.0'
+PREFERRED_CALLBACK_PORT = 8734
+AUTH_TTL_SECONDS = 10 * 60
+REFRESH_SKEW_SECONDS = 60
+MISSING_OAUTH_STATE_MESSAGE = 'Missing OAuth state. Start sign-in again.'
+PENDING_EXPIRED_MESSAGE = 'The login request expired. Start sign-in again.'
+LEGACY_REAUTH_MESSAGE = (
+    'Agent Analytics retired the previous agent-session login. '
+    'Sign in again to connect Hermes through MCP. '
+    'Approve access in the browser, and this Signals tab will keep updating on its own.'
+)
+CALLBACK_INSTRUCTIONS = (
+    'Approve access in the browser. This tab updates on its own when approval finishes. '
+    'If the browser cannot reach this computer, copy the full callback URL from the address bar and paste it below.'
+)
+CODE_INSTRUCTIONS = (
+    'This computer could not open a local login callback. Approve access in the browser, '
+    'then copy the full callback URL from the address bar (it contains code=) and paste it below.'
+)
+REAUTH_MESSAGE = 'Your Agent Analytics session expired. Sign in again to reconnect.'
 
 router = APIRouter()
-
-
-class AgentAnalyticsAPIError(RuntimeError):
-    """An upstream API failure with its machine-readable response details."""
-
-    def __init__(self, status_code: int, error_code: Optional[str], message: str, payload: Optional[Dict[str, Any]] = None):
-        super().__init__(message)
-        self.status_code = status_code
-        self.error_code = error_code
-        self.payload = payload or {}
+CallbackOpener = Callable[[], tuple]
 
 
 def default_state_path() -> Path:
@@ -70,279 +111,599 @@ def _empty_state() -> Dict[str, Any]:
             'refreshToken': None,
             'accessExpiresAt': None,
             'refreshExpiresAt': None,
+            'tokenType': None,
+            'scope': None,
+            'authScheme': None,
+            'oauth': None,
             'pendingAuthRequest': None,
             'lastError': None,
+            'migrationRequired': False,
         },
         'selectedProject': None,
     }
 
 
-def _sha256_hex(value: str) -> str:
-    return hashlib.sha256(value.encode('utf-8')).hexdigest()
-
-
 class AgentAnalyticsBackend:
-    def __init__(self, *, state_path: Optional[Path] = None, base_url: str = DEFAULT_BASE_URL):
+    def __init__(
+        self,
+        *,
+        state_path: Optional[Path] = None,
+        mcp_url: str = MCP_URL,
+        opener: Optional[Callable] = None,
+        callback_opener: Optional[CallbackOpener] = None,
+        now: Optional[Callable[[], float]] = None,
+    ):
         self.state_path = state_path or default_state_path()
-        self.base_url = base_url.rstrip('/')
+        self.mcp_url = mcp_url
+        self.opener = opener
+        self.callback_opener = callback_opener
+        self.now = now or _unix_now
+        self._lock = threading.Lock()
+        self._mcp: Optional[McpClient] = None
+        self._callback_server: Optional[LoopbackOAuthServer] = None
 
     def load_state(self) -> Dict[str, Any]:
         if not self.state_path.exists():
             return _empty_state()
         data = json.loads(self.state_path.read_text())
         state = _empty_state()
-        state.update(data)
+        state.update({key: value for key, value in data.items() if key != 'auth'})
         state['auth'].update(data.get('auth') or {})
         return state
 
     def save_state(self, state: Dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self.state_path.write_text(json.dumps(state, indent=2, sort_keys=True))
-
-    def _request_json(self, method: str, path: str, *, body: Optional[Dict[str, Any]] = None, access_token: Optional[str] = None, retry_on_refresh: bool = True) -> Dict[str, Any]:
-        headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'User-Agent': 'AgentAnalyticsHermesPlugin/0.1 (+https://github.com/Agent-Analytics/agent-analytics-hermes-plugin)',
-        }
-        if access_token:
-            headers['Authorization'] = f'Bearer {access_token}'
-        req = request.Request(
-            f'{self.base_url}{path}',
-            method=method,
-            headers=headers,
-            data=json.dumps(body).encode('utf-8') if body is not None else None,
-        )
         try:
-            with request.urlopen(req, timeout=30) as response:
-                return json.loads(response.read().decode('utf-8'))
-        except error.HTTPError as exc:
-            payload = {}
-            try:
-                response_payload = json.loads(exc.read().decode('utf-8'))
-                if isinstance(response_payload, dict):
-                    payload = response_payload
-            except Exception:
-                payload = {}
-            error_code = payload.get('error')
-            message = payload.get('message') or error_code or f'HTTP {exc.code}'
-            raise AgentAnalyticsAPIError(exc.code, error_code, message, payload) from exc
+            os.chmod(self.state_path, 0o600)
+        except OSError:
+            pass
 
-    def _normalize_status(self, state: Dict[str, Any], projects: Optional[list] = None) -> Dict[str, Any]:
+    def get_status(self) -> Dict[str, Any]:
+        with self._lock:
+            state = self._prepare_state()
+            projects: list = []
+            if _session_is_connected(state['auth']):
+                try:
+                    projects = self._list_projects(state)
+                    self.save_state(state)
+                except AgentAnalyticsAPIError as exc:
+                    if not state['auth'].get('accessToken'):
+                        self.save_state(state)
+                    elif exc.status_code == 401:
+                        self._clear_session(state, REAUTH_MESSAGE)
+                        self.save_state(state)
+                    else:
+                        state['auth']['lastError'] = str(exc)
+                        self.save_state(state)
+            return self._normalize_status(state, projects)
+
+    def start_auth(self) -> Dict[str, Any]:
+        with self._lock:
+            state = self._prepare_state()
+            discovery = discover(self.mcp_url, opener=self.opener)
+            challenge_methods = discovery.get('code_challenge_methods_supported') or []
+            if challenge_methods and 'S256' not in challenge_methods:
+                raise AgentAnalyticsAPIError(400, 'OAUTH_DISCOVERY', 'Authorization server does not support PKCE S256.')
+            grant_types = discovery.get('grant_types_supported') or []
+            if grant_types and 'refresh_token' not in grant_types:
+                raise AgentAnalyticsAPIError(400, 'OAUTH_DISCOVERY', 'Authorization server does not support refresh tokens.')
+            redirect_uri, completion_mode = self._open_callback(state)
+            oauth = self._ensure_client(state, discovery, redirect_uri)
+            verifier, challenge = make_pkce()
+            oauth_state = os.urandom(24).hex()
+            authorize_url = build_authorize_url(
+                authorization_endpoint=discovery['authorization_endpoint'],
+                client_id=oauth['clientId'],
+                redirect_uri=redirect_uri,
+                state=oauth_state,
+                code_challenge=challenge,
+                resource=discovery['resource'],
+                scopes=DEFAULT_SCOPES,
+            )
+            state['auth'].update({
+                'status': 'pending',
+                'connected': False,
+                'accessToken': None,
+                'refreshToken': None,
+                'accessExpiresAt': None,
+                'refreshExpiresAt': None,
+                'tokenType': None,
+                'scope': None,
+                'authScheme': None,
+                'accountSummary': None,
+                'tier': None,
+                'lastError': None,
+                'migrationRequired': False,
+                'pendingAuthRequest': {
+                    'authRequestId': oauth_state,
+                    'authorizeUrl': authorize_url,
+                    'expiresAt': int(self._now() + AUTH_TTL_SECONDS),
+                    'completionMode': completion_mode,
+                    'codeVerifier': verifier,
+                    'redirectUri': redirect_uri,
+                    'clientId': oauth['clientId'],
+                    'clientSecret': oauth.get('clientSecret'),
+                    'tokenEndpoint': discovery['token_endpoint'],
+                    'resource': discovery['resource'],
+                    'instructions': CODE_INSTRUCTIONS if completion_mode == 'code' else CALLBACK_INSTRUCTIONS,
+                },
+            })
+            self.save_state(state)
+            return self._normalize_status(state)
+
+    def poll_auth(self) -> Dict[str, Any]:
+        with self._lock:
+            state = self._prepare_state()
+            pending = state['auth'].get('pendingAuthRequest')
+            if not pending:
+                if _session_is_connected(state['auth']):
+                    projects = self._list_projects(state)
+                    self.save_state(state)
+                    return self._normalize_status(state, projects)
+                raise RuntimeError('No pending auth request')
+            if self._expire_pending(state):
+                return self._normalize_status(state)
+            return self._normalize_status(state)
+
+    def complete_oauth_code(self, code: str, oauth_state: str = '') -> Dict[str, Any]:
+        with self._lock:
+            return self._complete_oauth_code_locked(code, oauth_state)
+
+    def submit_authorization_code(self, raw: str, explicit_state: str = '') -> Dict[str, Any]:
+        code, parsed_state = parse_authorization_input(raw, explicit_state)
+        result = self.complete_oauth_code(code, parsed_state)
+        self._stop_callback_server()
+        return result
+
+    def fail_oauth(self, oauth_state: str, error: str, description: str = '') -> None:
+        with self._lock:
+            state = self._prepare_state()
+            pending = state['auth'].get('pendingAuthRequest') or {}
+            if oauth_state and pending.get('authRequestId') not in {None, '', oauth_state}:
+                raise RuntimeError('Unknown auth request')
+            state['auth']['pendingAuthRequest'] = None
+            state['auth']['status'] = 'signed_out'
+            state['auth']['connected'] = False
+            state['auth']['lastError'] = description or error or 'Login was not completed.'
+            self.save_state(state)
+
+    def disconnect(self) -> Dict[str, Any]:
+        with self._lock:
+            state = self._prepare_state()
+            oauth = state['auth'].get('oauth')
+            state['auth'] = _empty_state()['auth']
+            state['auth']['oauth'] = oauth
+            self._mcp = None
+            self._stop_callback_server()
+            self.save_state(state)
+            return self._normalize_status(state)
+
+    def select_project(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            state = self._prepare_state()
+            projects = self._list_projects(state)
+            project = next((item for item in projects if str(item.get('id')) == str(project_id)), None)
+            if not project:
+                raise RuntimeError('Project not found')
+            state['selectedProject'] = {
+                'id': project.get('id'),
+                'name': project.get('name'),
+                'allowedOrigins': project.get('allowed_origins'),
+            }
+            self.save_state(state)
+            return self._normalize_status(state, projects)
+
+    def get_summary(self, days: int = 7) -> Dict[str, Any]:
+        with self._lock:
+            state = self._prepare_state()
+            if not _session_is_connected(state['auth']):
+                raise RuntimeError('Not connected')
+            days = _bounded_days(days)
+            projects = self._list_projects(state)
+            account_usage, usage_failure = self._optional_section(
+                state,
+                'get_agent_analytics_usage_limits',
+                {},
+            )
+            if isinstance(account_usage, dict) and account_usage.get('tier') and not state['auth'].get('tier'):
+                state['auth']['tier'] = account_usage.get('tier')
+            today = datetime.now(timezone.utc).date().isoformat()
+            project_summaries = []
+            for project in projects:
+                project_name = project.get('name')
+                if not project_name:
+                    continue
+                unavailable: Dict[str, Any] = {}
+                if usage_failure:
+                    unavailable['usage'] = usage_failure
+                overview, overview_failure = self._optional_section(
+                    state,
+                    'analytics_overview',
+                    {'project': project_name, 'days': days},
+                )
+                pages, pages_failure = self._optional_section(
+                    state,
+                    'analytics_pages',
+                    {'project': project_name, 'type': 'entry', 'limit': 10},
+                )
+                events, events_failure = self._optional_section(
+                    state,
+                    'properties',
+                    {'project': project_name, 'days': days},
+                )
+                insights, insights_failure = self._optional_section(
+                    state,
+                    'analytics_insights',
+                    {'project': project_name, 'period': insight_period(days)},
+                )
+                if overview_failure:
+                    unavailable['stats'] = overview_failure
+                if pages_failure:
+                    unavailable['pages'] = pages_failure
+                if events_failure:
+                    unavailable['events'] = events_failure
+                if insights_failure:
+                    unavailable['insights'] = insights_failure
+                shell = project_shell(project, today_event_count(overview if isinstance(overview, dict) else {}, today))
+                project_summaries.append({
+                    'selectedProject': {
+                        'id': project.get('id'),
+                        'name': project_name,
+                        'allowedOrigins': project.get('allowed_origins'),
+                    },
+                    'project': shell,
+                    'usage': None if usage_failure else usage_payload(account_usage if isinstance(account_usage, dict) else {}, shell['usage_today']),
+                    'stats': None if overview_failure else overview_to_stats(overview if isinstance(overview, dict) else {}),
+                    'pages': None if pages_failure else pages_payload(pages if isinstance(pages, dict) else {}),
+                    'events': None if events_failure else events_payload(events if isinstance(events, dict) else {}),
+                    'insights': None if insights_failure else insights_payload(insights if isinstance(insights, dict) else {}),
+                    'unavailableSections': unavailable,
+                })
+            self.save_state(state)
+            return {
+                'days': days,
+                'projects': project_summaries,
+            }
+
+    def _expire_pending(self, state: Dict[str, Any]) -> bool:
+        pending = state['auth'].get('pendingAuthRequest') or {}
+        expires_at = pending.get('expiresAt')
+        if not pending or expires_at in (None, '') or self._now() <= float(expires_at):
+            return False
+        state['auth']['pendingAuthRequest'] = None
+        state['auth']['status'] = 'signed_out'
+        state['auth']['connected'] = False
+        state['auth']['lastError'] = PENDING_EXPIRED_MESSAGE
+        self.save_state(state)
+        return True
+
+    def _prepare_state(self) -> Dict[str, Any]:
+        state = self.load_state()
+        if self._migrate_legacy(state):
+            self.save_state(state)
+        return state
+
+    def _migrate_legacy(self, state: Dict[str, Any]) -> bool:
         auth = state['auth']
-        return {
-            'auth': {
-                'status': auth.get('status') or 'signed_out',
-                'connected': bool(auth.get('accessToken')),
-                'accountSummary': auth.get('accountSummary'),
-                'tier': auth.get('tier'),
-                'pendingAuthRequest': auth.get('pendingAuthRequest'),
-                'lastError': auth.get('lastError'),
-            },
-            'selectedProject': state.get('selectedProject'),
-            'projects': projects or [],
+        if not _is_legacy_auth(auth):
+            return False
+        preserved_oauth = auth.get('oauth') if isinstance(auth.get('oauth'), dict) and auth['oauth'].get('clientId') else None
+        selected_error = LEGACY_REAUTH_MESSAGE
+        auth.clear()
+        auth.update(_empty_state()['auth'])
+        auth['oauth'] = preserved_oauth
+        auth['lastError'] = selected_error
+        auth['migrationRequired'] = True
+        auth['status'] = 'signed_out'
+        self._mcp = None
+        return True
+
+    def _complete_oauth_code_locked(self, code: str, oauth_state: str) -> Dict[str, Any]:
+        state = self._prepare_state()
+        pending = state['auth'].get('pendingAuthRequest') or {}
+        if not pending:
+            if _session_is_connected(state['auth']):
+                projects = self._list_projects(state)
+                self.save_state(state)
+                return self._normalize_status(state, projects)
+            raise RuntimeError('No pending auth request')
+        presented = str(oauth_state or '').strip()
+        expected = str(pending.get('authRequestId') or '').strip()
+        if not presented or presented != expected:
+            raise RuntimeError(MISSING_OAUTH_STATE_MESSAGE if not presented else 'Unknown auth request')
+        if self._expire_pending(state):
+            raise RuntimeError(PENDING_EXPIRED_MESSAGE)
+        if not code:
+            raise RuntimeError('Missing authorization code')
+        try:
+            token = exchange_authorization_code(
+                token_endpoint=pending['tokenEndpoint'],
+                client_id=pending['clientId'],
+                code=code,
+                code_verifier=pending['codeVerifier'],
+                redirect_uri=pending['redirectUri'],
+                resource=pending['resource'],
+                client_secret=pending.get('clientSecret'),
+                opener=self.opener,
+            )
+        except AgentAnalyticsAPIError as exc:
+            state['auth']['lastError'] = str(exc)
+            self.save_state(state)
+            raise
+        self._store_token(state, token)
+        state['auth'].update({
+            'status': 'connected',
+            'connected': True,
+            'pendingAuthRequest': None,
+            'lastError': None,
+            'migrationRequired': False,
+        })
+        self._mcp = None
+        try:
+            self._hydrate_account(state)
+        except AgentAnalyticsAPIError:
+            pass
+        projects: list = []
+        try:
+            projects = self._list_projects(state)
+        except AgentAnalyticsAPIError:
+            projects = []
+        self.save_state(state)
+        return self._normalize_status(state, projects)
+
+    def _hydrate_account(self, state: Dict[str, Any]) -> None:
+        info = self._call_tool(state, 'session_info', {})
+        limits = self._call_tool(state, 'get_agent_analytics_usage_limits', {})
+        if isinstance(limits, dict) and limits.get('tier'):
+            state['auth']['tier'] = limits.get('tier')
+        session = info if isinstance(info, dict) else {}
+        state['auth']['accountSummary'] = {
+            'id': None,
+            'email': None,
+            'level': session.get('level'),
+            'scopes': session.get('scopes'),
         }
 
     def _list_projects(self, state: Dict[str, Any]) -> list:
         if not state['auth'].get('accessToken'):
             return []
-        data = self._request_json('GET', '/projects', access_token=state['auth']['accessToken'])
-        return data.get('projects') or []
+        data = self._call_tool(state, 'list_projects', {})
+        if isinstance(data, dict):
+            if isinstance(data.get('tier'), str) and not state['auth'].get('tier'):
+                state['auth']['tier'] = data.get('tier')
+            projects = data.get('projects') or []
+            return projects if isinstance(projects, list) else []
+        if isinstance(data, list):
+            return data
+        return []
 
-    def get_status(self) -> Dict[str, Any]:
-        state = self.load_state()
-        projects = []
-        if state['auth'].get('accessToken'):
-            try:
-                projects = self._list_projects(state)
-            except RuntimeError as exc:
-                last_error = str(exc)
-                state['auth'] = _empty_state()['auth']
-                state['auth']['lastError'] = last_error
+    def _optional_section(self, state: Dict[str, Any], tool: str, arguments: Dict[str, Any]):
+        try:
+            return self._call_tool(state, tool, arguments), None
+        except AgentAnalyticsAPIError as exc:
+            if exc.status_code == 403 and exc.error_code == 'PRO_REQUIRED':
+                return None, {'status': exc.status_code, 'code': exc.error_code}
+            raise
+
+    def _call_tool(self, state: Dict[str, Any], name: str, arguments: Dict[str, Any]) -> Any:
+        self._ensure_fresh_token(state)
+        try:
+            return self._invoke(state, name, arguments)
+        except McpUnauthorized:
+            self._refresh(state)
+            if not state['auth'].get('accessToken'):
+                raise
+            return self._invoke(state, name, arguments)
+
+    def _invoke(self, state: Dict[str, Any], name: str, arguments: Dict[str, Any]) -> Any:
+        try:
+            return self._mcp_client(state).call_tool(name, arguments)
+        except McpSessionExpired:
+            self._mcp = None
+            return self._mcp_client(state).call_tool(name, arguments)
+
+    def _mcp_client(self, state: Dict[str, Any]) -> McpClient:
+        token = state['auth'].get('accessToken') or ''
+        if self._mcp is None or self._mcp.access_token != token or self._mcp.endpoint != self.mcp_url:
+            self._mcp = McpClient(self.mcp_url, token, opener=self.opener)
+        return self._mcp
+
+    def _ensure_fresh_token(self, state: Dict[str, Any]) -> None:
+        expires = state['auth'].get('accessExpiresAt')
+        if expires is None:
+            return
+        if self._now() < float(expires) - REFRESH_SKEW_SECONDS:
+            return
+        self._refresh(state)
+
+    def _refresh(self, state: Dict[str, Any]) -> None:
+        auth = state['auth']
+        oauth = auth.get('oauth') or {}
+        refresh_token = auth.get('refreshToken')
+        if not refresh_token or not oauth.get('tokenEndpoint') or not oauth.get('clientId'):
+            self._clear_session(state, REAUTH_MESSAGE)
+            raise AgentAnalyticsAPIError(401, 'AUTH_REQUIRED', REAUTH_MESSAGE)
+        try:
+            token = refresh_access_token(
+                token_endpoint=oauth['tokenEndpoint'],
+                client_id=oauth['clientId'],
+                refresh_token=refresh_token,
+                resource=oauth.get('resource') or self.mcp_url,
+                client_secret=oauth.get('clientSecret'),
+                opener=self.opener,
+            )
+        except AgentAnalyticsAPIError as exc:
+            if exc.status_code in {400, 401} or exc.error_code in {'invalid_grant', 'invalid_token', 'invalid_client'}:
+                self._clear_session(state, REAUTH_MESSAGE)
                 self.save_state(state)
-        return self._normalize_status(state, projects)
-
-    def start_auth(self) -> Dict[str, Any]:
-        state = self.load_state()
-        code_verifier = os.urandom(16).hex()
-        started = self._request_json('POST', '/agent-sessions/start', body={
-            'mode': 'interactive',
-            'code_challenge': _sha256_hex(code_verifier),
-            'client_type': 'hermes_dashboard',
-            'client_name': 'Agent Analytics Hermes Plugin',
-            'client_instance_id': PLUGIN_ID,
-            'scopes': DEFAULT_SCOPES,
-            'metadata': {
-                'platform': 'hermes',
-                'plugin_id': PLUGIN_ID,
-                'requires_existing_account': True,
-                'setup_help_url': 'https://docs.agentanalytics.sh/installation/hermes/',
-            },
-        }, retry_on_refresh=False)
-        state['auth'].update({
-            'status': 'pending',
-            'connected': False,
-            'accessToken': None,
-            'refreshToken': None,
-            'accessExpiresAt': None,
-            'refreshExpiresAt': None,
-            'accountSummary': None,
-            'tier': None,
-            'lastError': None,
-            'pendingAuthRequest': {
-                'authRequestId': started['auth_request_id'],
-                'authorizeUrl': started['authorize_url'],
-                'pollToken': started['poll_token'],
-                'expiresAt': started.get('expires_at'),
-                'completionMode': started.get('completion_mode') or 'poll',
-                'codeVerifier': code_verifier,
-            },
-        })
+            raise
+        self._store_token(state, token)
+        self._mcp = None
         self.save_state(state)
-        return self._normalize_status(state)
 
-    def poll_auth(self) -> Dict[str, Any]:
-        state = self.load_state()
-        pending = state['auth'].get('pendingAuthRequest')
-        if not pending:
-            if state['auth'].get('accessToken'):
-                return self._normalize_status(state, self._list_projects(state))
-            raise RuntimeError('No pending auth request')
-        polled = self._request_json('POST', '/agent-sessions/poll', body={
-            'auth_request_id': pending['authRequestId'],
-            'poll_token': pending['pollToken'],
-        }, retry_on_refresh=False)
-        if polled.get('status') == 'pending':
-            return self._normalize_status(state)
-        if polled.get('status') not in {'approved', 'exchanged'}:
-            state['auth']['lastError'] = f"Auth request {polled.get('status', 'failed')}"
-            self.save_state(state)
-            return self._normalize_status(state)
-        self._exchange_into_state(state, pending['authRequestId'], polled['exchange_code'], pending.get('codeVerifier'))
-        self.save_state(state)
-        return self._normalize_status(state, self._list_projects(state))
+    def _store_token(self, state: Dict[str, Any], token: Dict[str, Any]) -> None:
+        auth = state['auth']
+        auth['accessToken'] = token.get('access_token')
+        if token.get('refresh_token'):
+            auth['refreshToken'] = token.get('refresh_token')
+        expires_in = token.get('expires_in')
+        if expires_in in (None, ''):
+            auth['accessExpiresAt'] = None
+        else:
+            auth['accessExpiresAt'] = int(self._now() + float(expires_in))
+        auth['tokenType'] = token.get('token_type') or 'Bearer'
+        auth['scope'] = token.get('scope')
+        auth['authScheme'] = 'mcp_oauth'
+        auth['connected'] = True
 
-    def _exchange_into_state(self, state: Dict[str, Any], auth_request_id: str, exchange_code: str, code_verifier: Optional[str]) -> Dict[str, Any]:
-        exchanged = self._request_json('POST', '/agent-sessions/exchange', body={
-            'auth_request_id': auth_request_id,
-            'exchange_code': exchange_code,
-            'code_verifier': code_verifier,
-        }, retry_on_refresh=False)
-        session = exchanged['agent_session']
-        account = exchanged.get('account') or {}
-        state['auth'].update({
-            'status': 'connected',
-            'connected': True,
-            'accessToken': session['access_token'],
-            'refreshToken': session['refresh_token'],
-            'accessExpiresAt': session.get('access_expires_at'),
-            'refreshExpiresAt': session.get('refresh_expires_at'),
-            'accountSummary': {
-                'id': account.get('id'),
-                'email': account.get('email'),
-            },
-            'tier': account.get('tier'),
-            'pendingAuthRequest': None,
-            'lastError': None,
-        })
-        return {
-            'status': 'connected',
-            'account': state['auth']['accountSummary'],
-        }
-
-    def complete_auth_callback(self, request_id: str, exchange_code: str) -> Dict[str, Any]:
-        state = self.load_state()
-        pending = state['auth'].get('pendingAuthRequest') or {}
-        if pending.get('authRequestId') != request_id:
-            raise RuntimeError('Unknown auth request')
-        result = self._exchange_into_state(state, request_id, exchange_code, pending.get('codeVerifier'))
-        self.save_state(state)
-        return result
-
-    def disconnect(self) -> Dict[str, Any]:
-        state = self.load_state()
+    def _clear_session(self, state: Dict[str, Any], message: str) -> None:
+        oauth = state['auth'].get('oauth')
         state['auth'] = _empty_state()['auth']
-        self.save_state(state)
-        return self._normalize_status(state)
+        state['auth']['oauth'] = oauth
+        state['auth']['lastError'] = message
+        state['auth']['migrationRequired'] = False
+        self._mcp = None
 
-    def select_project(self, project_id: str) -> Dict[str, Any]:
-        state = self.load_state()
-        projects = self._list_projects(state)
-        project = next((item for item in projects if str(item.get('id')) == str(project_id)), None)
-        if not project:
-            raise RuntimeError('Project not found')
-        state['selectedProject'] = {
-            'id': project.get('id'),
-            'name': project.get('name'),
-            'allowedOrigins': project.get('allowed_origins'),
+    def _ensure_client(self, state: Dict[str, Any], discovery: Dict[str, Any], redirect_uri: str) -> Dict[str, Any]:
+        oauth = state['auth'].get('oauth') or {}
+        redirect_uris = oauth.get('redirectUris') or []
+        if (
+            oauth.get('clientId')
+            and redirect_uri in redirect_uris
+            and oauth.get('tokenEndpoint') == discovery.get('token_endpoint')
+        ):
+            oauth['resource'] = discovery.get('resource') or oauth.get('resource')
+            oauth['authorizationEndpoint'] = discovery.get('authorization_endpoint')
+            state['auth']['oauth'] = oauth
+            return oauth
+        registration_endpoint = discovery.get('registration_endpoint')
+        if not registration_endpoint:
+            raise AgentAnalyticsAPIError(502, 'OAUTH_DISCOVERY', 'Authorization server does not advertise dynamic client registration.')
+        registered = register_client(
+            registration_endpoint,
+            redirect_uri=redirect_uri,
+            scopes=DEFAULT_SCOPES,
+            opener=self.opener,
+            client_name=CLIENT_NAME,
+        )
+        oauth = {
+            'issuer': discovery.get('issuer'),
+            'authorizationEndpoint': discovery.get('authorization_endpoint'),
+            'tokenEndpoint': discovery.get('token_endpoint'),
+            'registrationEndpoint': registration_endpoint,
+            'resource': discovery.get('resource') or self.mcp_url,
+            'clientId': registered.get('client_id'),
+            'clientSecret': registered.get('client_secret'),
+            'redirectUris': registered.get('redirect_uris') or [redirect_uri],
+            'scopes': list(DEFAULT_SCOPES),
         }
-        self.save_state(state)
-        return self._normalize_status(state, projects)
+        state['auth']['oauth'] = oauth
+        return oauth
 
-    def get_summary(self, days: int = 7) -> Dict[str, Any]:
-        state = self.load_state()
-        token = state['auth'].get('accessToken')
-        if not token:
-            raise RuntimeError('Not connected')
-
-        projects = self._list_projects(state)
-        project_summaries = []
-        for project_item in projects:
-            project_id = project_item.get('id')
-            project_name = project_item.get('name')
-            if not project_id or not project_name:
+    def _open_callback(self, state: Dict[str, Any]) -> tuple:
+        self._stop_callback_server()
+        if self.callback_opener is not None:
+            return self.callback_opener()
+        ports = [PREFERRED_CALLBACK_PORT]
+        for uri in (state['auth'].get('oauth') or {}).get('redirectUris') or []:
+            port = _loopback_port(uri)
+            if port and port not in ports:
+                ports.append(port)
+        ports.append(0)
+        for port in ports:
+            try:
+                server = LoopbackOAuthServer(self, port=port)
+                server.start()
+            except OSError:
                 continue
+            self._callback_server = server
+            return server.redirect_uri, 'callback'
+        return f'http://127.0.0.1:{PREFERRED_CALLBACK_PORT}/callback', 'code'
 
-            unavailable_sections = {}
+    def _stop_callback_server(self) -> None:
+        server = self._callback_server
+        self._callback_server = None
+        if server is not None:
+            server.stop()
 
-            def get_section(section: str, path: str) -> Optional[Dict[str, Any]]:
-                try:
-                    return self._request_json('GET', path, access_token=token)
-                except AgentAnalyticsAPIError as exc:
-                    if exc.status_code != 403 or exc.error_code != 'PRO_REQUIRED':
-                        raise
-                    unavailable_sections[section] = {
-                        'status': exc.status_code,
-                        'code': exc.error_code,
-                    }
-                    return None
-
-            project = get_section('project', f'/projects/{project_id}')
-            usage = get_section('usage', f'/projects/{project_id}/usage?days={days}')
-            stats = get_section('stats', f'/stats?project={project_name}&days={days}')
-            pages = get_section('pages', f'/pages?project={project_name}&type=entry&days={days}&limit=10')
-            events = get_section('events', f'/events?project={project_name}&days={days}&limit=10')
-            insights = get_section('insights', f'/insights?project={project_name}&period={days}d')
-
-            project_summaries.append({
-                'selectedProject': {
-                    'id': project_id,
-                    'name': project_name,
-                    'allowedOrigins': project_item.get('allowed_origins'),
-                },
-                'project': project,
-                'usage': usage,
-                'stats': stats,
-                'pages': pages,
-                'events': events,
-                'insights': insights,
-                'unavailableSections': unavailable_sections,
-            })
-
+    def _normalize_status(self, state: Dict[str, Any], projects: Optional[list] = None) -> Dict[str, Any]:
+        auth = state['auth']
+        connected = _session_is_connected(auth)
         return {
-            'days': days,
-            'projects': project_summaries,
+            'auth': {
+                'status': auth.get('status') or 'signed_out',
+                'connected': connected,
+                'accountSummary': auth.get('accountSummary'),
+                'tier': auth.get('tier'),
+                'pendingAuthRequest': _public_pending(auth.get('pendingAuthRequest')),
+                'lastError': auth.get('lastError'),
+                'migrationRequired': bool(auth.get('migrationRequired')),
+            },
+            'selectedProject': state.get('selectedProject'),
+            'projects': projects or [],
         }
+
+    def _now(self) -> float:
+        return float(self.now())
+
+
+def _session_is_connected(auth: Dict[str, Any]) -> bool:
+    return auth.get('status') == 'connected' and auth.get('authScheme') == 'mcp_oauth' and bool(auth.get('accessToken'))
+
+
+def _is_legacy_auth(auth: Dict[str, Any]) -> bool:
+    if auth.get('authScheme') == 'mcp_oauth' and auth.get('accessToken') and not str(auth.get('accessToken')).startswith(('aas_', 'aak_')):
+        return False
+    token = str(auth.get('accessToken') or '')
+    refresh = str(auth.get('refreshToken') or '')
+    pending = auth.get('pendingAuthRequest') or {}
+    if token.startswith(('aas_', 'aak_')) or refresh.startswith('aar_'):
+        return True
+    if pending.get('pollToken') or pending.get('completionMode') == 'poll':
+        return True
+    return bool(token) and auth.get('authScheme') != 'mcp_oauth'
+
+
+def _public_pending(pending: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not pending:
+        return None
+    return {
+        'authRequestId': pending.get('authRequestId'),
+        'authorizeUrl': pending.get('authorizeUrl'),
+        'expiresAt': pending.get('expiresAt'),
+        'completionMode': pending.get('completionMode') or 'callback',
+        'instructions': pending.get('instructions'),
+        'redirectUri': pending.get('redirectUri'),
+    }
+
+
+def _loopback_port(uri: str) -> Optional[int]:
+    parsed = urlparse(uri)
+    if parsed.hostname not in {'127.0.0.1', 'localhost'}:
+        return None
+    return parsed.port
+
+
+def _bounded_days(days: int) -> int:
+    try:
+        value = int(days)
+    except (TypeError, ValueError):
+        return 7
+    if value < 1:
+        return 7
+    return min(value, 365)
+
+
+def _unix_now() -> float:
+    return datetime.now(timezone.utc).timestamp()
 
 
 backend = AgentAnalyticsBackend()
 
 
 def _auth_callback_page(*, title: str, message: str, status_code: int = 200, auto_close: bool = False) -> HTMLResponse:
-    close_script = '<script>window.close();</script>' if auto_close else ''
-    button_label = 'Close window' if auto_close else 'Return to Hermes'
-    html = f"""<!doctype html><html><head><meta charset='utf-8'><title>{title}</title><style>body{{font-family:system-ui,sans-serif;background:#f3efe4;color:#101313;display:grid;place-items:center;min-height:100vh;margin:0}}.card{{background:#fff;padding:24px 28px;border-radius:18px;border:1px solid #d9d3c5;max-width:420px}}h1{{margin:0 0 8px;font-size:24px}}p{{margin:0 0 12px;color:#505757}}button{{border:1px solid #101313;background:#101313;color:#f7f2e6;border-radius:999px;padding:10px 16px;cursor:pointer}}</style></head><body><div class='card'><h1>{title}</h1><p>{message}</p><button onclick='window.close()'>{button_label}</button></div>{close_script}</body></html>"""
-    return HTMLResponse(html, status_code=status_code)
+    return HTMLResponse(callback_page(title=title, message=message, auto_close=auto_close), status_code=status_code)
 
 
 @router.get('/status')
@@ -354,8 +715,8 @@ async def get_status() -> Dict[str, Any]:
 async def start_auth() -> Dict[str, Any]:
     try:
         return backend.start_auth()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except (RuntimeError, AgentAnalyticsAPIError) as exc:
+        raise HTTPException(status_code=getattr(exc, 'status_code', 400) or 400, detail=str(exc)) from exc
 
 
 @router.post('/auth/poll')
@@ -363,19 +724,60 @@ async def poll_auth() -> Dict[str, Any]:
     try:
         return backend.poll_auth()
     except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post('/auth/exchange')
+async def exchange_auth(body: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        raw = body.get('callback_url') or body.get('code') or ''
+        return backend.submit_authorization_code(str(raw), str(body.get('state') or ''))
+    except AgentAnalyticsAPIError as exc:
+        raise HTTPException(status_code=exc.status_code or 400, detail={'error': exc.error_code, 'message': str(exc)}) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get('/auth/callback')
-async def auth_callback(request_id: str, exchange_code: str) -> HTMLResponse:
+async def auth_callback(
+    code: str = '',
+    state: str = '',
+    error: str = '',
+    error_description: str = '',
+    request_id: str = '',
+    exchange_code: str = '',
+) -> HTMLResponse:
+    if request_id or exchange_code:
+        return _auth_callback_page(
+            title='Login could not be completed',
+            message='This approval link used the retired agent-session login. Return to Hermes and sign in again.',
+            status_code=400,
+        )
+    if error:
+        try:
+            backend.fail_oauth(state, error, error_description)
+        except RuntimeError:
+            pass
+        return _auth_callback_page(
+            title='Login was not completed',
+            message=error_description or 'Return to Hermes and start login again.',
+            status_code=400,
+        )
     try:
-        backend.complete_auth_callback(request_id, exchange_code)
-    except RuntimeError:
+        backend.complete_oauth_code(code, state)
+    except RuntimeError as exc:
+        return _auth_callback_page(
+            title='Login could not be completed',
+            message=str(exc),
+            status_code=400,
+        )
+    except AgentAnalyticsAPIError:
         return _auth_callback_page(
             title='Login could not be completed',
             message='Return to Hermes and start login again. This approval link is no longer valid.',
             status_code=400,
         )
+    backend._stop_callback_server()
     return _auth_callback_page(
         title='Login complete',
         message='You can return to Hermes now. This window can close automatically.',
@@ -393,7 +795,7 @@ async def select_project(body: Dict[str, Any]) -> Dict[str, Any]:
     try:
         return backend.select_project(str(body.get('project_id') or ''))
     except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get('/summary')
@@ -406,4 +808,4 @@ async def summary(days: int = 7) -> Dict[str, Any]:
             detail={'error': exc.error_code, 'message': str(exc)},
         ) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

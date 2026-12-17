@@ -7,7 +7,7 @@
     "src": "dist/agent-analytics-icon-sidebar.png",
     "alt": "Agent Analytics logo"
   },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "tab": {
     "path": "/agent-analytics",
     "position": "after:skills"

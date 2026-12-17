@@ -1,6 +1,6 @@
 {
   "name": "@agent-analytics/hermes-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "description": "Hermes dashboard plugin for Agent Analytics — account connection, project selection, and read-only analytics inside Hermes.",
   "type": "module",
@@ -25,7 +25,8 @@
     "plugin.yaml",
     "__init__.py",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs/**"
   ],
   "publishConfig": {
     "access": "public"
