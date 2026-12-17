@@ -1,7 +1,7 @@
 import { authPopupFeatures } from './state-model.mjs';
 import { buildKpiCards, getPaidOnlyNotice, summarizeProjectHeader, summarizeTimeframe } from './summary-model.mjs';
 import { HERMES_THEME_TOKENS, heroBranding, resolveHermesThemeTokens } from './theme-model.mjs';
-import { derivePluginView } from './view-model.mjs';
+import { derivePluginView, parseAuthorizationCode } from './view-model.mjs';
 import {
   trackHermesPluginCta,
   trackHermesPluginFeature,
@@ -19,6 +19,7 @@ import {
   const AUTH_START_URL = '/api/plugins/agent-analytics/auth/start';
   const AUTH_POLL_URL = '/api/plugins/agent-analytics/auth/poll';
   const AUTH_DISCONNECT_URL = '/api/plugins/agent-analytics/auth/disconnect';
+  const AUTH_EXCHANGE_URL = '/api/plugins/agent-analytics/auth/exchange';
   const HERMES_SKILL_DOCS_URL = 'https://docs.agentanalytics.sh/installation/hermes/';
   const LOGO_SRC = `/dashboard-plugins/agent-analytics/dist/${heroBranding.logoFile}`;
   const ICON_SRC = `/dashboard-plugins/agent-analytics/dist/${heroBranding.iconFile}`;
@@ -189,6 +190,7 @@ import {
     const [error, setError] = useState('');
     const [loadingStatus, setLoadingStatus] = useState(true);
     const [loadingSummary, setLoadingSummary] = useState(false);
+    const [callbackCode, setCallbackCode] = useState('');
 
     const view = derivePluginView(status || {});
     const telemetryView = loadingStatus && !status ? 'loading_status' : view;
@@ -325,6 +327,26 @@ import {
       trackHermesPluginCta('start_setup', { view });
     }
 
+    let codeSubmitLock = false;
+    function handleSubmitCode() {
+      if (codeSubmitLock) return;
+      const parsed = parseAuthorizationCode(callbackCode);
+      if (!parsed.code) {
+        setError('Paste the callback URL from the browser address bar.');
+        return;
+      }
+      codeSubmitLock = true;
+      trackHermesPluginCta('submit_callback_code', { view });
+      setError('');
+      postJSON(AUTH_EXCHANGE_URL, { code: parsed.code, state: parsed.state })
+        .then((data) => {
+          setCallbackCode('');
+          setStatus(data);
+        })
+        .catch((err) => setError(err.message || 'Could not finish login from that callback URL.'))
+        .finally(() => { codeSubmitLock = false; });
+    }
+
     function handleOpenApprovalPage() {
       trackHermesPluginCta('open_approval_page', { view });
     }
@@ -348,6 +370,9 @@ import {
                 React.createElement(BrandLockup, null),
                 React.createElement(CardTitle, { className: 'aa-hermes-title' }, 'Link your Agent Analytics workspace')
               ),
+              status && status.auth && status.auth.lastError
+                ? React.createElement('p', { className: 'aa-hermes-error', role: 'alert' }, status.auth.lastError)
+                : null,
               React.createElement('p', { className: 'aa-hermes-muted aa-hermes-login-note' }, 'Agent Analytics opens a hosted sign-in page in your browser. After approval, this dashboard updates automatically.'),
               React.createElement('div', { className: 'aa-hermes-path-grid' },
                 React.createElement('div', { className: 'aa-hermes-path-card' },
@@ -373,10 +398,39 @@ import {
               React.createElement(Button, { className: 'aa-hermes-button', key: 'restart', onClick: handleStartOver }, 'Start over')
             ]
           },
-            React.createElement('p', { className: 'aa-hermes-muted' }, 'Complete approval on the hosted Agent Analytics page. This dashboard keeps polling and updates automatically when login is approved.'),
+            React.createElement('p', { className: 'aa-hermes-muted' }, (status && status.auth && status.auth.pendingAuthRequest && status.auth.pendingAuthRequest.instructions) || 'Complete approval on the hosted Agent Analytics page. This dashboard keeps polling and updates automatically when login is approved.'),
             status && status.auth && status.auth.pendingAuthRequest && status.auth.pendingAuthRequest.authorizeUrl
               ? React.createElement('a', { className: 'aa-hermes-doc-link', href: status.auth.pendingAuthRequest.authorizeUrl, target: '_blank', rel: 'noreferrer', onClick: handleOpenApprovalPage }, 'Open hosted approval page')
-              : null
+              : null,
+            React.createElement('form', {
+              className: 'aa-hermes-code-form',
+              onSubmit: function (event) {
+                event.preventDefault();
+                handleSubmitCode();
+              },
+            },
+              React.createElement('label', { className: 'aa-hermes-label', htmlFor: 'aa-hermes-oauth-code' }, 'Callback URL or code'),
+              React.createElement('input', {
+                id: 'aa-hermes-oauth-code',
+                className: 'aa-hermes-code-input',
+                value: callbackCode,
+                autoComplete: 'off',
+                spellCheck: 'false',
+                onKeyDown: function (event) {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    handleSubmitCode();
+                  }
+                },
+                onChange: function (event) { setCallbackCode(event.target.value); },
+              }),
+              React.createElement(Button, {
+                className: 'aa-hermes-button',
+                type: 'button',
+                key: 'finish-login',
+                onClick: handleSubmitCode,
+              }, 'Finish login')
+            )
           )
         : null,
       view === 'ready'

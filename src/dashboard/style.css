@@ -372,6 +372,36 @@
   padding: 0.9rem 1rem;
 }
 
+.aa-hermes-code-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  width: min(100%, 40rem);
+}
+
+.aa-hermes-code-input {
+  flex: 1 1 16rem;
+  min-height: 1.9rem;
+  padding: 0.34rem 0.7rem;
+  border: 1px solid color-mix(in srgb, var(--aa-panel-border) 80%, var(--aa-kicker));
+  border-radius: 0.35rem;
+  background: color-mix(in srgb, var(--aa-panel) 88%, transparent);
+  color: var(--aa-text-strong);
+  caret-color: var(--aa-kicker);
+  font: inherit;
+  font-size: var(--aa-font-xs);
+}
+
+.aa-hermes-code-input::placeholder {
+  color: var(--aa-text-muted);
+}
+
+.aa-hermes-code-input:focus {
+  outline: 2px solid color-mix(in srgb, var(--aa-kicker) 72%, white);
+  outline-offset: 2px;
+}
+
 .aa-hermes-doc-link {
   color: var(--aa-hermes-link, var(--aa-kicker, #0f9f5b));
   text-decoration: none;
