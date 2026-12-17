@@ -74,6 +74,8 @@ PLUGIN_VERSION = '0.2.0'
 PREFERRED_CALLBACK_PORT = 8734
 AUTH_TTL_SECONDS = 10 * 60
 REFRESH_SKEW_SECONDS = 60
+MISSING_OAUTH_STATE_MESSAGE = 'Missing OAuth state. Start sign-in again.'
+PENDING_EXPIRED_MESSAGE = 'The login request expired. Start sign-in again.'
 LEGACY_REAUTH_MESSAGE = (
     'Agent Analytics retired the previous agent-session login. '
     'Sign in again to connect Hermes through MCP. '
@@ -240,11 +242,7 @@ class AgentAnalyticsBackend:
                     self.save_state(state)
                     return self._normalize_status(state, projects)
                 raise RuntimeError('No pending auth request')
-            if pending.get('expiresAt') and self._now() > float(pending['expiresAt']):
-                state['auth']['pendingAuthRequest'] = None
-                state['auth']['status'] = 'signed_out'
-                state['auth']['lastError'] = 'The login request expired. Start sign-in again.'
-                self.save_state(state)
+            if self._expire_pending(state):
                 return self._normalize_status(state)
             return self._normalize_status(state)
 
@@ -368,6 +366,18 @@ class AgentAnalyticsBackend:
                 'projects': project_summaries,
             }
 
+    def _expire_pending(self, state: Dict[str, Any]) -> bool:
+        pending = state['auth'].get('pendingAuthRequest') or {}
+        expires_at = pending.get('expiresAt')
+        if not pending or expires_at in (None, '') or self._now() <= float(expires_at):
+            return False
+        state['auth']['pendingAuthRequest'] = None
+        state['auth']['status'] = 'signed_out'
+        state['auth']['connected'] = False
+        state['auth']['lastError'] = PENDING_EXPIRED_MESSAGE
+        self.save_state(state)
+        return True
+
     def _prepare_state(self) -> Dict[str, Any]:
         state = self.load_state()
         if self._migrate_legacy(state):
@@ -398,8 +408,12 @@ class AgentAnalyticsBackend:
                 self.save_state(state)
                 return self._normalize_status(state, projects)
             raise RuntimeError('No pending auth request')
-        if oauth_state and pending.get('authRequestId') != oauth_state:
-            raise RuntimeError('Unknown auth request')
+        presented = str(oauth_state or '').strip()
+        expected = str(pending.get('authRequestId') or '').strip()
+        if not presented or presented != expected:
+            raise RuntimeError(MISSING_OAUTH_STATE_MESSAGE if not presented else 'Unknown auth request')
+        if self._expire_pending(state):
+            raise RuntimeError(PENDING_EXPIRED_MESSAGE)
         if not code:
             raise RuntimeError('Missing authorization code')
         try:
@@ -751,7 +765,13 @@ async def auth_callback(
         )
     try:
         backend.complete_oauth_code(code, state)
-    except (RuntimeError, AgentAnalyticsAPIError):
+    except RuntimeError as exc:
+        return _auth_callback_page(
+            title='Login could not be completed',
+            message=str(exc),
+            status_code=400,
+        )
+    except AgentAnalyticsAPIError:
         return _auth_callback_page(
             title='Login could not be completed',
             message='Return to Hermes and start login again. This approval link is no longer valid.',

@@ -90,6 +90,9 @@ class LoopbackOAuthServer:
                     auto_close=True,
                 )
                 status = 200
+        except RuntimeError as exc:
+            body = callback_page(title='Login could not be completed', message=str(exc))
+            status = 400
         except Exception:
             body = callback_page(
                 title='Login could not be completed',

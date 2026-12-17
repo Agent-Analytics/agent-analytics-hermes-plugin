@@ -204,8 +204,111 @@ class PluginApiTests(unittest.TestCase):
             fake = FakeAgentAnalytics()
             backend = _backend(pathlib.Path(tmp) / 'state.json', fake)
             backend.start_auth()
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(RuntimeError) as raised:
                 backend.submit_authorization_code(f'{REDIRECT}?code=nope&state=other')
+            self.assertEqual(str(raised.exception), 'Unknown auth request')
+            self.assertNotIn('/token', ''.join(fake.paths()))
+
+    def test_missing_and_empty_state_are_rejected_before_token_exchange(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / 'state.json'
+            fake = FakeAgentAnalytics()
+            backend = _backend(state_path, fake)
+            started = backend.start_auth()
+            oauth_state = started['auth']['pendingAuthRequest']['authRequestId']
+            attempts = [
+                lambda: backend.complete_oauth_code('nope', ''),
+                lambda: backend.complete_oauth_code('nope', '   '),
+                lambda: backend.submit_authorization_code(f'{REDIRECT}?code=nope'),
+                lambda: backend.submit_authorization_code(f'{REDIRECT}?code=nope&state='),
+                lambda: backend.submit_authorization_code(f'{REDIRECT}?code=nope&state=%20'),
+                lambda: backend.submit_authorization_code('nope', ' '),
+            ]
+            for attempt in attempts:
+                with self.assertRaises(RuntimeError) as raised:
+                    attempt()
+                self.assertEqual(str(raised.exception), plugin_api.MISSING_OAUTH_STATE_MESSAGE)
+            self.assertNotIn('/token', ''.join(fake.paths()))
+            saved = json.loads(state_path.read_text())
+            self.assertEqual(saved['auth']['pendingAuthRequest']['authRequestId'], oauth_state)
+
+    def test_auth_routes_reject_missing_and_empty_state(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeAgentAnalytics()
+            backend = _backend(pathlib.Path(tmp) / 'state.json', fake)
+            backend.start_auth()
+            original = plugin_api.backend
+            plugin_api.backend = backend
+            try:
+                with self.assertRaises(plugin_api.HTTPException) as exchange_missing:
+                    asyncio.run(plugin_api.exchange_auth({'callback_url': f'{REDIRECT}?code=nope'}))
+                with self.assertRaises(plugin_api.HTTPException) as exchange_empty:
+                    asyncio.run(plugin_api.exchange_auth({'code': 'nope', 'state': ''}))
+                callback = asyncio.run(plugin_api.auth_callback(code='nope', state=''))
+                callback_blank = asyncio.run(plugin_api.auth_callback(code='nope', state='   '))
+            finally:
+                plugin_api.backend = original
+            self.assertEqual(exchange_missing.exception.status_code, 400)
+            self.assertEqual(exchange_missing.exception.detail, plugin_api.MISSING_OAUTH_STATE_MESSAGE)
+            self.assertEqual(exchange_empty.exception.status_code, 400)
+            self.assertEqual(exchange_empty.exception.detail, plugin_api.MISSING_OAUTH_STATE_MESSAGE)
+            self.assertEqual(callback.status_code, 400)
+            self.assertIn(plugin_api.MISSING_OAUTH_STATE_MESSAGE, callback.body.decode('utf-8'))
+            self.assertEqual(callback_blank.status_code, 400)
+            self.assertNotIn('/token', ''.join(fake.paths()))
+
+    def test_expired_pending_callback_is_rejected_before_token_exchange(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / 'state.json'
+            state_path.write_text(json.dumps({
+                'auth': {
+                    'status': 'pending',
+                    'connected': False,
+                    'authScheme': None,
+                    'pendingAuthRequest': {
+                        'authRequestId': 'state_old',
+                        'authorizeUrl': 'https://mcp.agentanalytics.sh/authorize?state=state_old',
+                        'expiresAt': FIXED_NOW - 1,
+                        'completionMode': 'callback',
+                        'codeVerifier': 'verifier',
+                        'redirectUri': REDIRECT,
+                        'clientId': 'client_hermes',
+                        'tokenEndpoint': 'https://mcp.agentanalytics.sh/token',
+                        'resource': 'https://mcp.agentanalytics.sh/mcp',
+                    },
+                },
+            }))
+            fake = FakeAgentAnalytics()
+            backend = _backend(state_path, fake)
+            with self.assertRaises(RuntimeError) as raised:
+                backend.complete_oauth_code('late-code', 'state_old')
+            self.assertEqual(str(raised.exception), plugin_api.PENDING_EXPIRED_MESSAGE)
+            self.assertNotIn('/token', ''.join(fake.paths()))
+            saved = json.loads(state_path.read_text())
+            self.assertIsNone(saved['auth']['pendingAuthRequest'])
+            self.assertEqual(saved['auth']['lastError'], plugin_api.PENDING_EXPIRED_MESSAGE)
+
+            state_path.write_text(json.dumps({
+                'auth': {
+                    'status': 'pending',
+                    'connected': False,
+                    'pendingAuthRequest': {
+                        'authRequestId': 'state_old',
+                        'expiresAt': FIXED_NOW - 5,
+                        'codeVerifier': 'verifier',
+                        'redirectUri': REDIRECT,
+                        'clientId': 'client_hermes',
+                        'tokenEndpoint': 'https://mcp.agentanalytics.sh/token',
+                        'resource': 'https://mcp.agentanalytics.sh/mcp',
+                    },
+                },
+            }))
+            with self.assertRaises(RuntimeError) as exchange_raised:
+                backend.submit_authorization_code(f'{REDIRECT}?code=late-code&state=state_old')
+            self.assertEqual(str(exchange_raised.exception), plugin_api.PENDING_EXPIRED_MESSAGE)
             self.assertNotIn('/token', ''.join(fake.paths()))
 
     def test_refresh_rotates_tokens_before_an_expired_summary_read(self):
@@ -579,6 +682,32 @@ class LoopbackCallbackTests(unittest.TestCase):
             error_server.stop()
             if error_server.thread:
                 error_server.thread.join(timeout=2)
+
+    def test_loopback_callback_rejects_missing_and_empty_state(self):
+        import tempfile
+        from oauth_callback import LoopbackOAuthServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / 'state.json'
+            fake = FakeAgentAnalytics()
+            backend = _backend(state_path, fake)
+            backend.start_auth()
+            for query in ('?code=nope', '?code=nope&state=', '?code=nope&state=%20'):
+                server = LoopbackOAuthServer(backend, port=0)
+                server.start()
+                try:
+                    with self.assertRaises(HTTPError) as raised:
+                        urlopen(server.redirect_uri + query, timeout=5)
+                    body = raised.exception.read().decode('utf-8')
+                    self.assertEqual(raised.exception.code, 400)
+                    self.assertIn(plugin_api.MISSING_OAUTH_STATE_MESSAGE, body)
+                finally:
+                    server.stop()
+                    if server.thread:
+                        server.thread.join(timeout=2)
+            self.assertNotIn('/token', ''.join(fake.paths()))
+            saved = json.loads(state_path.read_text())
+            self.assertIsNotNone(saved['auth']['pendingAuthRequest'])
 
 
 if __name__ == '__main__':
